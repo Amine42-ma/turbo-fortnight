@@ -1,0 +1,41 @@
+name: توليد مفتاح توقيع دائم
+
+on:
+  workflow_dispatch:
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: تجهيز Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: إنشاء المفتاح الدائم وشهادته
+        run: |
+          set -e
+          PASS=$(openssl rand -hex 16)
+          keytool -genkeypair -v -keystore upload-keystore.jks \
+            -alias upload -keyalg RSA -keysize 2048 -validity 9125 \
+            -storepass "$PASS" -keypass "$PASS" \
+            -dname "CN=Ain Alfajr, O=Ain Alfajr, C=US"
+          keytool -export -rfc -keystore upload-keystore.jks -alias upload \
+            -storepass "$PASS" -file upload_certificate.pem
+          base64 -w0 upload-keystore.jks > keystore_base64.txt
+          {
+            echo "KEYSTORE_PASSWORD=$PASS"
+            echo "KEY_PASSWORD=$PASS"
+            echo "KEY_ALIAS=upload"
+          } > secrets_values.txt
+
+      - name: رفع الملفات الناتجة
+        uses: actions/upload-artifact@v4
+        with:
+          name: upload-key-files
+          path: |
+            upload_certificate.pem
+            keystore_base64.txt
+            secrets_values.txt
+            
