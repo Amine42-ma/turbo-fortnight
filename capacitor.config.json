@@ -1,0 +1,9 @@
+{
+  "appId": "com.ainalfajr.game",
+  "appName": "عين الفجر",
+  "webDir": "www",
+  "backgroundColor": "#000000",
+  "android": {
+    "allowMixedContent": false
+  }
+}
