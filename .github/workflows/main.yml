@@ -4,10 +4,10 @@ on:
   push:
     branches: [main, master]
     paths-ignore: ['**.md']
-  workflow_dispatch:        # يتيح لك تشغيله يدوياً من تبويب Actions
+  workflow_dispatch:
 
 permissions:
-  contents: write           # لنشر الملفات في صفحة Releases
+  contents: write
 
 jobs:
   build:
@@ -16,8 +16,6 @@ jobs:
     env:
       VERSION_CODE: ${{ github.run_number }}
       VERSION_NAME: 1.0.${{ github.run_number }}
-      # اختيارية: مفتاح التوقيع الدائم (مطلوب لتحديث التطبيق في Google Play)
-      # إن لم تضفه يُنشأ مفتاح مؤقت تلقائياً ويُوقَّع به الـ AAB
       KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
       KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
       KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -27,7 +25,7 @@ jobs:
       - name: تنزيل الملفات
         uses: actions/checkout@v4
 
-      - name: ترتيب الملفات (من مستوى واحد إلى المجلدات التي يحتاجها أندرويد)
+      - name: ترتيب الملفات
         run: |
           mkdir -p www assets
           cp index.html www/index.html
@@ -54,10 +52,12 @@ jobs:
         run: npx cap add android
 
       - name: توليد الأيقونة وشاشة البداية
-        run: >
-          npx capacitor-assets generate --android
-          --iconBackgroundColor '#000000' --iconBackgroundColorDark '#000000'
-          --splashBackgroundColor '#000000' --splashBackgroundColorDark '#000000'
+        run: |
+          npx capacitor-assets generate --android \
+            --iconBackgroundColor '#000000' \
+            --iconBackgroundColorDark '#000000' \
+            --splashBackgroundColor '#000000' \
+            --splashBackgroundColorDark '#000000'
 
       - name: ضبط الإعدادات (أفقي + ملء الشاشة + رقم الإصدار)
         run: python3 patch.py android
@@ -68,49 +68,79 @@ jobs:
       - name: قبول تراخيص أندرويد
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
-      - name: بناء AAB (للمتجر) + APK (للتجربة المباشرة)
+      - name: بناء AAB و APK للإصدار النهائي
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew bundleRelease assembleDebug --no-daemon
+          ./gradlew bundleRelease assembleRelease --no-daemon
 
-      - name: توقيع ملف AAB وتجميع الملفات الناتجة
+      - name: توقيع AAB و APK بالمفتاح الدائم
         run: |
-          set -e
+          set -euo pipefail
+
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::السر KEYSTORE_BASE64 غير موجود. أضف أسرار التوقيع الأربعة إلى GitHub قبل البناء."
+            exit 1
+          fi
+
+          : "${KEYSTORE_PASSWORD:?أضف السر KEYSTORE_PASSWORD}"
+          : "${KEY_ALIAS:?أضف السر KEY_ALIAS}"
+          KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          export KEY_PASSWORD
+
           mkdir -p out
           KS="$RUNNER_TEMP/release.keystore"
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            : "${KEYSTORE_PASSWORD:?أضف السر KEYSTORE_PASSWORD}"
-            : "${KEY_ALIAS:?أضف السر KEY_ALIAS}"
-            : "${KEY_PASSWORD:=$KEYSTORE_PASSWORD}"
-            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
-            echo "التوقيع بالمفتاح الدائم الخاص بك"
-          else
-            echo "::warning::لا يوجد مفتاح توقيع دائم. تم إنشاء مفتاح مؤقت لهذا البناء فقط، ولن يصلح لتحديث التطبيق لاحقاً في Google Play."
-            KEYSTORE_PASSWORD=$(openssl rand -hex 12)
-            KEY_PASSWORD="$KEYSTORE_PASSWORD"
-            KEY_ALIAS=temp
-            keytool -genkeypair -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" \
-              -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Ain Alfajr, O=Ain Alfajr, C=US"
-          fi
-          export KEYSTORE_PASSWORD KEY_PASSWORD KEY_ALIAS
-          jarsigner -keystore "$KS" \
-            -storepass:env KEYSTORE_PASSWORD -keypass:env KEY_PASSWORD \
-            -sigalg SHA256withRSA -digestalg SHA-256 \
+
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$KS"
+          test -s "$KS"
+
+          keytool -list -keystore "$KS" \
+            -storepass:env KEYSTORE_PASSWORD \
+            -alias "$KEY_ALIAS" > /dev/null
+
+          AAB="android/app/build/outputs/bundle/release/app-release.aab"
+          test -f "$AAB"
+
+          jarsigner \
+            -keystore "$KS" \
+            -storepass:env KEYSTORE_PASSWORD \
+            -keypass:env KEY_PASSWORD \
+            -sigalg SHA256withRSA \
+            -digestalg SHA-256 \
             -signedjar out/ain-alfajr.aab \
-            android/app/build/outputs/bundle/release/app-release.aab "$KEY_ALIAS"
+            "$AAB" "$KEY_ALIAS"
+
           jarsigner -verify out/ain-alfajr.aab
-          cp android/app/build/outputs/apk/debug/app-debug.apk out/ain-alfajr.apk
-          ls -lh out
+
+          APK="$(find android/app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)"
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::لم يتم العثور على ملف APK للإصدار النهائي."
+            exit 1
+          fi
+
+          BUILD_TOOLS_VERSION="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner"
+
+          "$APKSIGNER" sign \
+            --ks "$KS" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --out out/ain-alfajr.apk \
+            "$APK"
+
+          "$APKSIGNER" verify --verbose out/ain-alfajr.apk
+
+          ls -lh out/
 
       - name: رفع الملفات (تحميل من صفحة التشغيل)
         uses: actions/upload-artifact@v4
         with:
           name: ain-alfajr-android
           path: out/*
+          if-no-files-found: error
 
-      - name: نشر في صفحة Releases (رابط تحميل مباشر)
+      - name: نشر في صفحة Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -118,7 +148,7 @@ jobs:
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" out/* --clobber
           else
-            gh release create "$TAG" out/* --title "عين الفجر $VERSION_NAME" \
-              --notes "ain-alfajr.aab ← للرفع على Google Play. ain-alfajr.apk ← للتثبيت المباشر على الهاتف (فعّل «التثبيت من مصادر غير معروفة» عند الطلب)."
+            gh release create "$TAG" out/* \
+              --title "عين الفجر $VERSION_NAME" \
+              --notes "ain-alfajr.aab للرفع على Google Play. ain-alfajr.apk للتثبيت المباشر على الهاتف."
           fi
-          
